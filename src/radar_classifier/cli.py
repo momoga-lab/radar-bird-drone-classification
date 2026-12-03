@@ -28,6 +28,11 @@ def train(spec, fold, seed, data, device, settings, out):
     (train_samples, train_arrays), (valid_samples, valid_arrays) = data.training_sets(fold)
     training, scalers = spec.dataset(train_samples, train_arrays)
     validation, _ = spec.dataset(valid_samples, valid_arrays, scalers)
+    if spec.uses_narrow_std and device == "cuda":
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.use_deterministic_algorithms(False)
     torch.manual_seed(seed)
     model = spec.build().to(device)
     optimizer_args = dict(settings["optimizer"])
@@ -37,11 +42,16 @@ def train(spec, fold, seed, data, device, settings, out):
     loader = DataLoader(training, batch_size=settings["batch_size"], shuffle=True,
                         generator=torch.Generator().manual_seed(seed))
     val_loader = DataLoader(validation, batch_size=settings["batch_size"])
+    train_eval_loader = DataLoader(training, batch_size=settings["batch_size"]) if spec.uses_narrow_std else None
     history = []
     for epoch in range(1, settings["epochs"] + 1):
         loss = train_epoch(model, loader, optimizer, weights, device)
+        training_eval = evaluate(model, train_eval_loader, device)[0] if train_eval_loader is not None else None
         score, p = evaluate(model, val_loader, device)
-        history.append({"epoch": epoch, "train_loss": loss, **score})
+        record = {"epoch": epoch, "train_loss": loss, **score}
+        if training_eval is not None:
+            record["training_eval"] = training_eval
+        history.append(record)
     save_json(out / "training.json", history)
     save_json(out / "standardizers.json", scalers)
     torch.save({name: value.cpu() for name, value in model.state_dict().items()}, out / "weights.pt")
@@ -121,7 +131,7 @@ def main():
             sub.add_argument("--output", type=Path, required=True)
         if command == "benchmark":
             sub.set_defaults(device="cuda")
-            sub.add_argument("--rounds", type=int, default=5)
+            sub.add_argument("--rounds", type=int, default=6)
     args = parser.parse_args()
     if args.command == "download":
         download(args.archive)
@@ -143,4 +153,4 @@ def main():
         run(args.output, data, args.device, settings)
     else:
         from .benchmark import run
-        run(args.output, data, args.device, args.rounds)
+        run(args.output, data, args.device, args.rounds, settings["seeds"])

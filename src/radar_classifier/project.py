@@ -14,7 +14,7 @@ import torch
 from .dataset import list_samples, read_spectrogram
 from .features import median_center
 from .fold_data import FoldDataset, Standardizer
-from .model import BasicCNN, KERNELS, NarrowCNN, SpreadCNN, TIME_STRIDES, conv_block
+from .model import BasicCNN, KERNELS, NarrowCNN, SpreadCNN, TIME_STRIDES, conv_block, std_from_centered
 from .spread import scaled_spread, spread_from_centered
 
 
@@ -30,7 +30,7 @@ EXPERIMENTS = {
     "compensation": ("2-off", "2-on", "3-off", "3-on"),
     "spread": ("none", "std", "iqr", "both"),
     "narrow": ("b",),
-    "compression": ("a", "b"),
+    "compression": ("a", "b", "c"),
     "demo": ("none", "std", "iqr", "both"),
 }
 
@@ -104,10 +104,18 @@ class ModelSpec:
     @property
     def stored(self):
         if self.experiment == "compression":
-            return ModelSpec("depth", "depth-3") if self.variant == "a" else ModelSpec("narrow", "b")
+            return {
+                "a": ModelSpec("depth", "depth-3"),
+                "b": ModelSpec("narrow", "b"),
+                "c": ModelSpec("narrow-std", "c"),
+            }[self.variant]
         if self.experiment == "spread" and self.variant in ("none", "both"):
             return ModelSpec("compensation", "3-off" if self.variant == "none" else "3-on")
         return self
+
+    @property
+    def uses_narrow_std(self):
+        return self.stored.experiment == "narrow-std"
 
     @property
     def spread_mode(self):
@@ -122,8 +130,8 @@ class ModelSpec:
             return SpreadCNN(3)
         if self.experiment == "compensation":
             return SpreadCNN(int(self.variant[0]))
-        if self.stored.experiment == "narrow":
-            return NarrowCNN(conv_block, enabled_std=False)
+        if self.stored.experiment in ("narrow", "narrow-std"):
+            return NarrowCNN(conv_block, enabled_std=self.uses_narrow_std)
         size = KERNELS[self.variant] if self.experiment == "kernel" else KERNELS["3x5"]
         strides = TIME_STRIDES[self.variant.split("-")[-1]] if self.experiment == "time" else (2, 2)
         pooling = self.variant if self.experiment == "pooling" else "avg"
@@ -147,13 +155,18 @@ class ModelSpec:
         centered = [median_center(x) for x in matrices]
         images = np.stack([x[None] for x in centered])
         mode = self.spread_mode
+        narrow_std = np.stack([std_from_centered(x) for x in centered]) if self.uses_narrow_std else None
         if scalers is None:
             scalers = {"image": Standardizer.fit(images, image=True).as_dict()}
-            if mode is not None:
+            if narrow_std is not None:
+                scalers["std"] = Standardizer.fit(narrow_std).as_dict()
+            elif mode is not None:
                 full_spread = np.stack([spread_from_centered(x) for x in centered])
                 scalers["spread"] = Standardizer.fit(full_spread).as_dict()
         inputs = {"image": Standardizer(**scalers["image"]).transform(images)}
-        if mode == "none":
+        if narrow_std is not None:
+            inputs["std"] = Standardizer(**scalers["std"]).transform(narrow_std)
+        elif mode == "none":
             inputs["spread"] = torch.zeros((len(samples), 32))
         elif mode is not None:
             spread = np.stack([spread_from_centered(x, mode) for x in centered])

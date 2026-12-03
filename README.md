@@ -43,10 +43,10 @@ python -m radar_classifier evaluate spread --output artifacts/spread
 | 池化 | 平均 96.53%，最大 88.97%，等权混合 92.49% |
 | 深度 | 旧两层 94.19%，三层 96.66%，四层 88.23% |
 | 旧两层补偿 | 同轮旧两层从额外特征置零的 93.98% 升至加标准差（Std）和四分位距（IQR）的 98.82%。同轮三层分别是 96.66% 与 98.94% |
-| 新窄两层 B | 三层纯谱图 A 为 96.66%，新窄两层纯谱图 B 为 94.60% |
+| 窄两层特征补偿 | 三层纯谱图 A 为 96.66%，窄两层纯谱图 B 为 94.60%，窄两层加 Std 的 C 为 98.02% |
 | 原三层特征消融 | 额外特征置零 96.663%，仅 Std 98.939%，仅 IQR 97.136%，两者 98.944% |
 
-评价命令重新读取每折验证样本，生成 `summary.csv`、逐折逐种子指标及逐图类别概率。每次选择一个新的输出目录即可并排比较运行。可用 `--variant`、`--fold` 和 `--seed` 缩小范围。各折权重及标准化参数位于 `checkpoints/`，数据划分位于 `data/splits/`。
+评价命令重新读取每折验证样本，生成 `summary.csv`、逐折逐种子指标及逐图类别概率。每次选择一个新的输出目录即可并排比较运行。可用 `--variant`、`--fold` 和 `--seed` 缩小范围。例如，`python -m radar_classifier evaluate compression --variant c --output artifacts/c-score` 只复算 C 的四折成绩。C 的 12 份第 20 轮权重位于 `checkpoints/narrow-std/`，每折的图像和 Std 标准化参数与各折权重存放在一起。数据划分见 `data/splits/`。
 
 ### 波动干预和单图效率
 
@@ -56,7 +56,8 @@ python -m radar_classifier benchmark --device cuda --output artifacts/timing
 ```
 
 - `diagnose` 固定 A、B 权重，把每张图纵向分为 16 个频带。每次只将一个频带的逐频点时间残差乘以 0.5 或 1.5，保留其时间均值。覆盖 348 张图、两个模型、三个种子和 16 带，共 33,408 组双向配对。历史结果中全部满足缩小波动时无人机概率上升、放大时下降。程序生成逐图、分组、翻转及方向统计。支持用 `--device cpu` 运行。
-- `benchmark` 比较 A、B、新窄两层加 Std（C），以及把 C 的谱图和 Std 合并上传的路径。B、C 在工程计时中使用配对初始化，C 路径实时提取 Std。端到端从已解码的 dB 图开始，到同步得到类别结束。默认五轮，`--rounds 1` 可试运行。程序报告中位数、第 90 百分位和相对常驻基线的 CUDA 分配增量。历史 RTX 3060 Laptop GPU 的复测中，A、B、C 分别为 2.914、2.616、3.229 ms，合并上传 C 为 3.169 ms。本机耗时取决于设备与运行负载。
+- `benchmark` 为每折加载训练好的 A、B、C 和各自的标准化参数。结果中的 `c` 将谱图和 Std 分开上传，`c-packed` 将它们合并成一次上传。两条路径共用同一份 C 权重，计时前逐图校验输入和分类分数。纯前向从输入已在显卡开始，端到端从已解码的 dB 图开始，计入预处理、实时 Std、传输和同步返回类别。
+- 默认六轮，三个种子各两轮。`--rounds 1` 以种子 2026 试运行。`summary.csv` 汇总中位耗时、第 90 百分位和 CUDA 峰值显存。峰值在只加载一份模型、预热后逐图测量。`--device cpu` 可用于检查流程。历史 RTX 3060 Laptop GPU 上，四条路径的端到端中位耗时依次为 A 2.6815、B 2.4278、C 分开上传 3.0197、C 合并上传 2.9810 ms。同机对应峰值为 9.654、9.634、9.636、9.636 MiB。本机耗时取决于设备与运行负载。
 
 ## 从头训练
 
@@ -64,9 +65,10 @@ python -m radar_classifier benchmark --device cuda --output artifacts/timing
 python -m radar_classifier train depth --variant depth-3 --fold 1 --seed 2026 --device cuda --output artifacts/train-example
 python -m radar_classifier train compensation --device cuda --output artifacts/train-compensation
 python -m radar_classifier train narrow --device cuda --output artifacts/train-narrow
+python -m radar_classifier train compression --variant c --device cuda --output artifacts/train-c
 ```
 
-第一条命令训练一个模型，后两条按配置展开四折和三个随机种子。固定 20 轮、批量 16、AdamW，以及按训练侧类别频数加权的交叉熵。标准化在每折训练侧拟合。训练生成权重、标准化参数、训练指标与验证预测。CPU 可运行同一协议。重新训练的具体数值会受 PyTorch 和硬件影响，复核归档成绩时使用 `evaluate`。
+第一条命令训练一个模型，其余命令按配置展开四折和三个随机种子。固定 20 轮、批量 16、AdamW，以及按训练侧类别频数加权的交叉熵。标准化在每折训练侧拟合。C 用与 B 相同的种子初始化图像分支和打乱样本，额外拟合 Std 分支。C 的 `training.json` 记录每轮加权训练损失、训练集评价损失与 F1，以及验证损失与 F1。CPU 可运行同一协议。重新训练的具体数值会受 PyTorch 和硬件影响，复核归档成绩时使用 `evaluate`。
 
 ## 数据与代码来源
 

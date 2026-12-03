@@ -238,5 +238,17 @@
   "checkpoints/demo/seed-2028/none.pt": "e8e9d9880064f8e72e2217b53d1dc4f48404d4a8cd7b18e62267355e79c90874",
   "checkpoints/demo/seed-2028/std.pt": "03e411215801e9a371365025570b7e012c51dbe12ed9d64d547a2a494ea4dc6d",
   "checkpoints/demo/seed-2028/iqr.pt": "9c7ef9b1d7d0c98c0c97709268b68f1be3872398700c05cacdb8923e1f57631b",
-  "checkpoints/demo/seed-2028/both.pt": "1258b3022490280ecf808e31c39dc90171d6d60739e2f68c902be8e5d2679d74"
+  "checkpoints/demo/seed-2028/both.pt": "1258b3022490280ecf808e31c39dc90171d6d60739e2f68c902be8e5d2679d74",
+  "checkpoints/narrow-std/fold-1/seed-2026/c.pt": "ce41baf2f98b7092fbd68c88caf536074b1ef69c214185d70875fe830a0dfb14",
+  "checkpoints/narrow-std/fold-1/seed-2027/c.pt": "7505f276ba051e65bcc8cbbe8aeb92ab28a44fb2ad4a14fdbcfa14ca6ae8a92b",
+  "checkpoints/narrow-std/fold-1/seed-2028/c.pt": "519407d62731a22bd449af21925522457bb45414ec9c9119e841a2512fd69f65",
+  "checkpoints/narrow-std/fold-2/seed-2026/c.pt": "da6185cc29ea389db0704bb94d183998a65dffae5d3f3da1df44a1b17e2d6a54",
+  "checkpoints/narrow-std/fold-2/seed-2027/c.pt": "5d0fd883b9cb697432b66cf04fb5f4731647ed9c3ca0deea3788d561f26ebdc8",
+  "checkpoints/narrow-std/fold-2/seed-2028/c.pt": "ae1da2b612fbca09b64c41eb44c975d4dcd03a849dd28ced299cd4330e4d41ab",
+  "checkpoints/narrow-std/fold-3/seed-2026/c.pt": "4b9e17770e50eaf72c045e80d639b13d182b3fa8a324ff868f975222525198f7",
+  "checkpoints/narrow-std/fold-3/seed-2027/c.pt": "6df4ded26877d98c94fc73ee0d975e8d3a012839c22ce802963d99d83a3fc40e",
+  "checkpoints/narrow-std/fold-3/seed-2028/c.pt": "aba32d2f74ec276bb5ff217dcb3990fff23ada4ec3bb6061fd539393fb0fe8ff",
+  "checkpoints/narrow-std/fold-4/seed-2026/c.pt": "6bc0ed243db8d3f3905b7e343360746d079d0da759650b125392d8aec42bdf28",
+  "checkpoints/narrow-std/fold-4/seed-2027/c.pt": "ddee3c8e54dd391e36262bf9f297b369ee04fbf27ad0c03b50d007fc16a059a4",
+  "checkpoints/narrow-std/fold-4/seed-2028/c.pt": "b27ba7d276ec099e8e17767ae3218e905999143f0834291a00b9e777208ed0bc"
 }

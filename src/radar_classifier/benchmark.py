@@ -1,6 +1,6 @@
-"""Batch-one resource measurements with real feature extraction and transfer."""
+"""Batch-one resource measurements with the shipped A/B/C checkpoints."""
 
-from itertools import permutations
+from itertools import cycle, islice
 from time import perf_counter_ns
 
 import numpy as np
@@ -9,8 +9,13 @@ import torch
 from .diagnostics import write_csv
 from .features import median_center
 from .fold_data import Standardizer
-from .model import NarrowCNN, conv_block, std_from_centered
-from .project import ROOT, ModelSpec, load_json, save_json
+from .model import std_from_centered
+from .project import ModelSpec, save_json
+
+
+PATHS = ("a", "b", "c", "c-packed")
+ORDERS = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1))
+SCOPES = ("forward", "end_to_end")
 
 
 def prepare(raw, scales, include_std):
@@ -33,81 +38,167 @@ def transfer(inputs, device, packed):
             "std": joined.narrow(0, image.numel(), std.numel()).view(std.shape)}
 
 
+def sync(device):
+    if device == "cuda":
+        torch.cuda.synchronize()
+
+
+def release(models, device):
+    for model in models:
+        model.cpu()
+    if device == "cuda":
+        torch.cuda.synchronize()
+        clear_workspace = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
+        if clear_workspace is not None:
+            clear_workspace()
+        torch.cuda.empty_cache()
+
+
+def batch(raw, scales, path, device):
+    return transfer(prepare(raw, scales, path.startswith("c")), device, path == "c-packed")
+
+
+def end_to_end(model, raw, scales, path, device):
+    return int(model(batch(raw, scales, path, device)).argmax(1).item())
+
+
+def load_fold_models(data, seeds):
+    models, scalers, samples = {}, {}, {}
+    for fold, split in data.folds.items():
+        members, arrays = data.subset(split["validation"])
+        samples.update({member.member: (fold, array) for member, array in zip(members, arrays, strict=True)})
+        for seed in seeds:
+            fold_scalers = {}
+            for variant in ("a", "b", "c"):
+                models[seed, fold, variant], fold_scalers[variant] = ModelSpec("compression", variant).frozen(fold, seed, "cpu")
+            if not (fold_scalers["a"]["image"] == fold_scalers["b"]["image"] == fold_scalers["c"]["image"]):
+                raise ValueError("A/B/C checkpoints do not share the same fold image standardization.")
+            c_scales = fold_scalers["c"]
+            scalers[fold] = Standardizer(**c_scales["image"]), Standardizer(**c_scales["std"])
+    return models, scalers, samples
+
+
+def verify_transfers(models, scales, samples, seeds, device):
+    checked = 0
+    for seed in seeds:
+        for fold in scales:
+            model = models[seed, fold, "c"].to(device)
+            for group, raw in samples.values():
+                if group != fold:
+                    continue
+                cpu = prepare(raw, scales[fold], True)
+                separate, packed = transfer(cpu, device, False), transfer(cpu, device, True)
+                for key in separate:
+                    if (separate[key].stride() != packed[key].stride()
+                            or not torch.equal(separate[key].contiguous().view(torch.int32),
+                                               packed[key].contiguous().view(torch.int32))):
+                        raise ValueError("C packed inputs differ from separately uploaded inputs.")
+                if not torch.equal(model(separate).view(torch.int32), model(packed).view(torch.int32)):
+                    raise ValueError("C packed logits differ from separately uploaded logits.")
+                checked += 1
+            del separate, packed
+            release((model,), device)
+    return checked
+
+
+def measure_latency(models, scales, samples, rounds, device):
+    generator = np.random.default_rng(20261203)
+    records = []
+    for round_id, seed in enumerate(rounds, 1):
+        active = {(fold, variant): models[seed, fold, variant].to(device)
+                  for fold in scales for variant in ("a", "b", "c")}
+        shuffled = list(generator.permutation(sorted(samples)))
+        warmup = [member for fold in scales for member in [m for m in shuffled if samples[m][0] == fold][:6]]
+        for scope in SCOPES:
+            for index, member in enumerate(warmup + shuffled):
+                fold, raw = samples[member]
+                order = ORDERS[(index + round_id - 1) % len(ORDERS)]
+                for path_index in order:
+                    path = PATHS[path_index]
+                    model = active[fold, "c" if path == "c-packed" else path]
+                    if scope == "forward":
+                        prepared = batch(raw, scales[fold], path, device)
+                        sync(device)
+                        start = perf_counter_ns()
+                        result = model(prepared)
+                        sync(device)
+                        elapsed = perf_counter_ns() - start
+                        del result, prepared
+                    else:
+                        sync(device)
+                        start = perf_counter_ns()
+                        end_to_end(model, raw, scales[fold], path, device)
+                        elapsed = perf_counter_ns() - start
+                    if index >= len(warmup):
+                        records.append({"scope": scope, "round": round_id, "seed": seed, "member": member,
+                                        "path": path, "milliseconds": elapsed / 1e6})
+        release(active.values(), device)
+    return records
+
+
+def measure_memory(models, scales, samples, seeds):
+    records = []
+    device = "cuda"
+    for path in PATHS:
+        for seed in seeds:
+            for fold in scales:
+                model = models[seed, fold, "c" if path == "c-packed" else path].to(device)
+                fold_samples = [(member, raw) for member, (group, raw) in samples.items() if group == fold]
+                for _, raw in fold_samples[:6]:
+                    end_to_end(model, raw, scales[fold], path, device)
+                for scope in SCOPES:
+                    for member, raw in fold_samples:
+                        if scope == "forward":
+                            prepared = batch(raw, scales[fold], path, device)
+                        sync(device)
+                        baseline = torch.cuda.memory_allocated()
+                        torch.cuda.reset_peak_memory_stats()
+                        if scope == "forward":
+                            result = model(prepared)
+                            sync(device)
+                        else:
+                            end_to_end(model, raw, scales[fold], path, device)
+                        peak = torch.cuda.max_memory_allocated()
+                        records.append({"scope": scope, "seed": seed, "member": member, "path": path,
+                                        "cuda_peak_allocated_bytes": peak, "cuda_peak_increase_bytes": peak - baseline})
+                        if scope == "forward":
+                            del result, prepared
+                release((model,), device)
+    return records
+
+
 @torch.inference_mode()
-def run(output, data, device, rounds):
+def run(output, data, device, rounds, seeds):
     if rounds < 1:
         raise ValueError("Select at least one round.")
     output.mkdir(parents=True, exist_ok=False)
-    torch.manual_seed(2026)
-    paths = ("a", "b", "c", "c-packed")
-    narrow = NarrowCNN(conv_block, False).to(device).eval()
-    fused = NarrowCNN(conv_block, True).to(device).eval()
-    missing, unexpected = fused.load_state_dict(narrow.state_dict(), strict=False)
-    if set(missing) != {"std_projection.weight", "std_head.weight"} or unexpected:
-        raise ValueError("The initialized image branches must match.")
-    specs = {}
-    inputs = {}
-    for fold in data.folds:
-        a, image = ModelSpec("compression", "a").frozen(fold, 2026, device)
-        full = load_json(ROOT / f"checkpoints/spread/fold-{fold}/standardizers.json")["spread"]
-        scales = (Standardizer(**image["image"]),
-                  Standardizer(np.array(full["mean"][:16]), np.array(full["scale"][:16])))
-        specs[fold] = ({"a": a, "b": narrow, "c": fused, "c-packed": fused}, scales)
-        samples, raw = data.subset(data.folds[fold]["validation"])
-        for sample, matrix in zip(samples, raw):
-            image_only = transfer(prepare(matrix, scales, False), device, False)
-            with_spread = transfer(prepare(matrix, scales, True), device, False)
-            inputs[sample.member] = (fold, matrix, image_only, with_spread)
+    round_seeds = list(islice(cycle([*seeds, *reversed(seeds)]), rounds))
+    used_seeds = sorted(set(round_seeds))
+    torch.set_num_threads(1)
     if device == "cuda":
-        sync = torch.cuda.synchronize
-    else:
-        def sync(): pass
-
-    def call(name, member, scope):
-        fold, raw, image, spread = inputs[member]
-        models, scales = specs[fold]
-        with_std = name.startswith("c")
-        if scope == "forward":
-            returned = models[name](spread if with_std else image)
-            sync()
-            return returned
-        batch = transfer(prepare(raw, scales, with_std), device, name == "c-packed")
-        return int(models[name](batch).argmax(1).item())
-
-    order = list(permutations(paths))
-    generator = np.random.default_rng(2026)
-    rows = []
-    members = sorted(inputs)
-    for scope in ("forward", "end_to_end"):
-        for round_id in range(1, rounds + 1):
-            shuffled = generator.permutation(members)
-            for member in shuffled[:24]:
-                for name in paths:
-                    call(name, member, scope)
-            for index, member in enumerate(shuffled):
-                for name in order[(index + round_id) % len(order)]:
-                    sync()
-                    start = perf_counter_ns()
-                    call(name, member, scope)
-                    rows.append({"scope": scope, "round": round_id, "member": member, "path": name,
-                                 "milliseconds": (perf_counter_ns() - start) / 1e6})
-    write_csv(output / "timings.csv", rows)
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
+    models, scales, samples = load_fold_models(data, used_seeds)
+    verified = verify_transfers(models, scales, samples, used_seeds, device)
+    timings = measure_latency(models, scales, samples, round_seeds, device)
+    write_csv(output / "timings.csv", timings)
+    memory = measure_memory(models, scales, samples, used_seeds) if device == "cuda" else []
+    if memory:
+        write_csv(output / "memory.csv", memory)
     summary = []
-    for scope in ("forward", "end_to_end"):
-        for name in paths:
-            duration = [row["milliseconds"] for row in rows if row["scope"] == scope and row["path"] == name]
-            peak = None
-            if device == "cuda":
-                # All models and prepared inputs stay resident. Report the increase above that baseline.
-                baseline = torch.cuda.memory_allocated()
-                torch.cuda.reset_peak_memory_stats()
-                for member in members[:24]:
-                    call(name, member, scope)
-                sync()
-                peak = torch.cuda.max_memory_allocated() - baseline
-            summary.append({"scope": scope, "path": name, "p50_ms": float(np.median(duration)),
-                            "p90_ms": float(np.quantile(duration, .9)), "cuda_peak_increase_bytes": peak})
+    for scope in SCOPES:
+        for path in PATHS:
+            durations = [row["milliseconds"] for row in timings if (row["scope"], row["path"]) == (scope, path)]
+            mem = [row for row in memory if (row["scope"], row["path"]) == (scope, path)]
+            summary.append({"scope": scope, "path": path, "calls": len(durations), "p50_ms": float(np.median(durations)),
+                            "p90_ms": float(np.quantile(durations, .9)),
+                            "cuda_peak_allocated_bytes": max((row["cuda_peak_allocated_bytes"] for row in mem), default=None),
+                            "cuda_peak_increase_bytes": max((row["cuda_peak_increase_bytes"] for row in mem), default=None)})
     write_csv(output / "summary.csv", summary)
     save_json(output / "settings.json", {"device": torch.cuda.get_device_name() if device == "cuda" else "cpu",
-                                       "rounds": rounds, "batch_size": 1, "torch": torch.__version__})
-    print(f"Measured {len(rows):,} calls. See {output / 'summary.csv'}")
+                                       "rounds": rounds, "round_seeds": round_seeds, "batch_size": 1, "torch": torch.__version__,
+                                       "checkpoints": "fold-specific trained A/B/C", "verified_c_image_seed_pairs": verified})
+    print(f"Measured {len(timings):,} calls with trained checkpoints; verified {verified:,} C image/seed pairs. "
+          f"See {output / 'summary.csv'}")
